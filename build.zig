@@ -4,9 +4,12 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const vaxis = b.dependency("vaxis", .{
+    // A debug build of raylib takes seconds to draw or export one frame.
+    const raylib = b.dependency("raylib", .{
         .target = target,
-        .optimize = optimize,
+        .optimize = .ReleaseFast,
+        .raudio = false,
+        .rmodels = false,
     });
 
     const names = [_]struct { name: []const u8, desc: []const u8 }{
@@ -38,7 +41,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "options", .module = test_options.createModule() },
-            .{ .name = "vaxis", .module = vaxis.module("vaxis") },
+            .{ .name = "raylib", .module = raylib.module("raylib") },
         },
     });
 
@@ -63,9 +66,13 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "options", .module = opts.createModule() },
-                .{ .name = "vaxis", .module = vaxis.module("vaxis") },
             },
         });
+
+        // Only plot links raylib, so the other programs build and run without graphics libraries.
+        if (std.mem.eql(u8, item.name, "plot")) {
+            mod.addImport("raylib", raylib.module("raylib"));
+        }
 
         const exe = b.addExecutable(.{ .name = item.name, .root_module = mod });
 
@@ -73,7 +80,6 @@ pub fn build(b: *std.Build) void {
         check.dependOn(&exe.step);
 
         const run = b.addRunArtifact(exe);
-        run.step.dependOn(b.getInstallStep());
 
         if (b.args) |args| {
             run.addArgs(args);

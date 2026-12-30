@@ -17,6 +17,12 @@ zig build
 
 This creates `train`, `predict`, `precision`, and `plot` in `zig-out/bin`.
 
+The first build downloads and compiles raylib 6.0, which only `plot` uses. On
+Linux, `zig build`, `check`, `test` and `plot` need the OpenGL and X11
+development packages; `zig build train`, `predict` and `precision` do not. The
+linker may print `neither ET_REL nor LLVM bitcode` warnings there; they are
+harmless.
+
 ### 1. Train the model
 
 ```sh
@@ -43,6 +49,8 @@ zig build train -- \
 zig build predict -- --weights weight.pt
 ```
 
+Before training, `theta0` and `theta1` are 0, so every estimate is `0.00`.
+
 Enter a mileage when prompted:
 
 ```text
@@ -64,20 +72,22 @@ It prints:
 
 ### 4. Open the plot bonus
 
-Run this inside a real terminal:
-
 ```sh
 zig build plot -- --data data/data.csv --weights weight.pt
 ```
 
-The plot contains:
+A resizable window opens. It contains:
 
-- yellow data points;
+- orange data points;
 - the trained model in green;
 - the mathematical ordinary-least-squares reference in blue;
 - price on the horizontal axis and mileage on the vertical axis.
 
-Press `q`, Escape, or Ctrl-C to close it.
+Press `q` or Escape to close it. To write a PNG file without opening a window:
+
+```sh
+zig build plot -- --output plot.png
+```
 
 ## Useful correction commands
 

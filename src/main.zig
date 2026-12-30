@@ -1,6 +1,6 @@
 const std = @import("std");
 const options = @import("options");
-const vaxis = @import("vaxis");
+const PlotWindow = @import("PlotWindow.zig");
 
 pub const LinearRegression = struct {
     pub const Feature = enum {
@@ -38,6 +38,7 @@ pub const LinearRegression = struct {
         epsilon: f64 = 1e-10,
         seed: u64 = 0,
         train_split: f64 = 1,
+        maybe_output: ?[:0]const u8 = null,
         help: bool = false,
     };
 
@@ -53,6 +54,7 @@ pub const LinearRegression = struct {
         epsilon,
         seed,
         train_split,
+        output,
     };
 
     fn identifyOption(flag: []const u8, comptime feature: Feature) ?Option {
@@ -93,7 +95,13 @@ pub const LinearRegression = struct {
                 }
             },
 
-            else => {},
+            .plot => {
+                if (std.mem.eql(u8, flag, "--output")) {
+                    return .output;
+                }
+            },
+
+            .predict, .precision => {},
         }
 
         return null;
@@ -102,7 +110,11 @@ pub const LinearRegression = struct {
     pub fn parseArgs(it: *std.process.Args.Iterator, comptime feature: Feature) !Config {
         var c: Config = .{};
 
+        errdefer std.log.err("run {s} --help to see the options and their accepted values", .{@tagName(feature)});
+
         while (it.next()) |arg| {
+            errdefer std.log.err("invalid option or value: {s}", .{arg});
+
             const is_long_help = std.mem.eql(u8, arg, "--help");
 
             const is_short_help = std.mem.eql(u8, arg, "-h");
@@ -140,6 +152,7 @@ pub const LinearRegression = struct {
                 .epsilon => c.epsilon = try std.fmt.parseFloat(f64, value),
                 .seed => c.seed = try std.fmt.parseInt(u64, value, 10),
                 .train_split => c.train_split = try std.fmt.parseFloat(f64, value),
+                .output => c.maybe_output = value,
             }
         }
 
@@ -147,7 +160,8 @@ pub const LinearRegression = struct {
             return error.InvalidArgument;
         }
 
-        if (!finite(c.learning_rate) or c.learning_rate <= 0) {
+        // Standardized gradient descent multiplies the error by (1 - rate) per step, so 2 never converges.
+        if (!finite(c.learning_rate) or c.learning_rate <= 0 or c.learning_rate >= 2) {
             return error.InvalidArgument;
         }
 
@@ -263,7 +277,15 @@ pub const LinearRegression = struct {
     }
 
     fn loadWeights(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Model {
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024));
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => {
+                std.log.warn("{s} not found: using theta0 = 0 and theta1 = 0 until the model is trained", .{path});
+
+                return .{};
+            },
+
+            else => return err,
+        };
         defer gpa.free(bytes);
 
         return parseWeights(bytes);
@@ -329,8 +351,7 @@ pub const LinearRegression = struct {
             return error.UnusableScale;
         }
 
-        var t0: f64 = 0;
-        var t1: f64 = 0;
+        var scaled_model: Model = .{ .theta0 = 0, .theta1 = 0 };
         var epoch: usize = 0;
 
         while (epoch < epochs) : (epoch += 1) {
@@ -341,7 +362,7 @@ pub const LinearRegression = struct {
             for (points) |p| {
                 const x = (p.km - mx) / sx;
                 const y = (p.price - my) / sy;
-                const e = t0 + t1 * x - y;
+                const e = scaled_model.estimate(x) - y;
 
                 g0 += e;
                 g1 += e * x;
@@ -369,17 +390,20 @@ pub const LinearRegression = struct {
                 break;
             }
 
-            t0 -= rate * g0;
-            t1 -= rate * g1;
+            const tmp_theta0 = rate * g0;
+            const tmp_theta1 = rate * g1;
 
-            if (!finite(t0) or !finite(t1)) {
+            scaled_model.theta0 -= tmp_theta0;
+            scaled_model.theta1 -= tmp_theta1;
+
+            if (!finite(scaled_model.theta0) or !finite(scaled_model.theta1)) {
                 return error.TrainingDiverged;
             }
         }
 
         const model: Model = .{
-            .theta1 = sy * t1 / sx,
-            .theta0 = my + sy * t0 - (sy * t1 / sx) * mx,
+            .theta1 = sy * scaled_model.theta1 / sx,
+            .theta0 = my + sy * scaled_model.theta0 - (sy * scaled_model.theta1 / sx) * mx,
         };
 
         if (!finite(model.theta0) or !finite(model.theta1)) {
@@ -392,11 +416,12 @@ pub const LinearRegression = struct {
     pub fn metrics(points: []const Point, model: Model) Metrics {
         var mean: f64 = 0;
 
+        // Averaging offsets from the first point keeps the mean of constant data exact.
         for (points) |p| {
-            mean += p.price;
+            mean += p.price - points[0].price;
         }
 
-        mean /= @floatFromInt(points.len);
+        mean = points[0].price + mean / @as(f64, @floatFromInt(points.len));
 
         var ae: f64 = 0;
         var se: f64 = 0;
@@ -441,6 +466,13 @@ pub const LinearRegression = struct {
             return error.InvalidModel;
         }
 
+        const file_name = std.fs.path.basename(path);
+
+        // Renaming onto "." or ".." panics in debug builds instead of returning an error.
+        if (std.mem.eql(u8, file_name, ".") or std.mem.eql(u8, file_name, "..")) {
+            return error.IsDir;
+        }
+
         const contents = try std.fmt.allocPrint(gpa, "theta0,theta1\n{d},{d}\n", .{ model.theta0, model.theta1 });
         defer gpa.free(contents);
 
@@ -448,8 +480,8 @@ pub const LinearRegression = struct {
         const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp.{x}", .{ path, @as(u96, @bitCast(nonce)) });
         defer gpa.free(tmp);
 
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = contents });
         errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = contents });
         try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, io);
     }
 
@@ -482,7 +514,7 @@ pub const LinearRegression = struct {
             \\  --data PATH            Input CSV file. Default: data/data.csv
             \\  --weights PATH         Output weight file. Default: weight.pt
             \\  --epochs N             Maximum gradient steps. Default: 10000
-            \\  --learning-rate X      Positive gradient step size. Default: 0.1
+            \\  --learning-rate X      Gradient step size in (0, 2). Default: 0.1
             \\  --epsilon X            Non-negative convergence threshold. Default: 1e-10
             \\  --seed N               Shuffle seed for split training. Default: 0
             \\  --train-split X        Training fraction in (0, 1]. Default: 1.0
@@ -534,17 +566,18 @@ pub const LinearRegression = struct {
         try w.writeAll(
             \\Usage: plot [OPTIONS]
             \\
-            \\Open a responsive terminal plot with linear axes.
+            \\Open a resizable window showing the data and the fitted line.
             \\Price is horizontal (x); mileage in kilometers is vertical (y).
             \\The trained model is green; a closed-form ordinary least-squares
-            \\reference model is blue. Axis labels show five precise graduations.
+            \\reference model is blue.
             \\
             \\Options:
             \\  --data PATH            Input CSV file. Default: data/data.csv
             \\  --weights PATH         Input weight file. Default: weight.pt
+            \\  --output PATH          Write the plot to a .png file and open no window.
             \\
             \\Controls:
-            \\  q, Escape, Ctrl-C       Close the plot.
+            \\  q, Escape              Close the window.
             \\
             \\Example:
             \\  plot --data data/data.csv --weights weight.pt
@@ -562,7 +595,8 @@ pub const LinearRegression = struct {
         const c = try parseArgs(&args, feature);
 
         var out_buf: [4096]u8 = undefined;
-        var fw: std.Io.File.Writer = .init(.stdout(), init.io, &out_buf);
+        // Streaming keeps appended or shared output intact; the default mode writes at offset 0.
+        var fw: std.Io.File.Writer = .initStreaming(.stdout(), init.io, &out_buf);
         const out = &fw.interface;
 
         if (c.help) {
@@ -587,15 +621,15 @@ pub const LinearRegression = struct {
                     }
 
                     const model = try train(points[0..count], c.epochs, c.learning_rate, c.epsilon);
-                    try save(model, init.gpa, init.io, c.weights);
                     const mt = try checkedMetrics(points[0..count], model);
                     const mv = try checkedMetrics(points[count..], model);
+                    try save(model, init.gpa, init.io, c.weights);
 
                     std.log.info("theta0={d}, theta1={d}; train R2={d:.6}; validation R2={d:.6}", .{ model.theta0, model.theta1, mt.r2, mv.r2 });
                 } else {
                     const model = try train(points, c.epochs, c.learning_rate, c.epsilon);
-                    try save(model, init.gpa, init.io, c.weights);
                     const m = try checkedMetrics(points, model);
+                    try save(model, init.gpa, init.io, c.weights);
                     std.log.info("theta0={d}, theta1={d}; R2={d:.6}, MAE={d:.2}, RMSE={d:.2}", .{ model.theta0, model.theta1, m.r2, m.mae, m.rmse });
                 }
             },
@@ -605,9 +639,9 @@ pub const LinearRegression = struct {
                 try out.writeAll("Enter mileage (km): ");
                 try out.flush();
                 var in_buf: [256]u8 = undefined;
-                var fr: std.Io.File.Reader = .init(.stdin(), init.io, &in_buf);
-                const line = try fr.interface.takeDelimiterInclusive('\n');
-                const km = try std.fmt.parseFloat(f64, std.mem.trim(u8, line, " \t\r\n"));
+                var fr: std.Io.File.Reader = .initStreaming(.stdin(), init.io, &in_buf);
+                const line = try fr.interface.takeDelimiter('\n') orelse return error.MissingMileage;
+                const km = std.fmt.parseFloat(f64, std.mem.trim(u8, line, " \t\r")) catch return error.InvalidMileage;
 
                 if (!finite(km) or km < 0) {
                     return error.InvalidMileage;
@@ -636,20 +670,11 @@ pub const LinearRegression = struct {
 
                 const model = try loadWeights(init.gpa, init.io, c.weights);
                 _ = try checkedMetrics(points, model);
-                try runPlot(init, points, model);
+                try PlotWindow.run(points, model, c.maybe_output);
             },
         }
 
         try out.flush();
-    }
-
-    pub fn plotCoordinate(v: f64, min: f64, max: f64, size: usize) usize {
-        if (size <= 1 or max <= min) {
-            return 0;
-        }
-
-        const scaled = (v - min) / (max - min) * @as(f64, @floatFromInt(size - 1));
-        return @min(size - 1, @as(usize, @intFromFloat(@max(0, @min(@as(f64, @floatFromInt(size - 1)), scaled)))));
     }
 
     pub fn ordinaryLeastSquares(points: []const Point) !Model {
@@ -658,12 +683,12 @@ pub const LinearRegression = struct {
         var sum_y: f64 = 0;
 
         for (points) |point| {
-            sum_x += point.km;
-            sum_y += point.price;
+            sum_x += point.km - points[0].km;
+            sum_y += point.price - points[0].price;
         }
 
-        const mean_x = sum_x / count;
-        const mean_y = sum_y / count;
+        const mean_x = points[0].km + sum_x / count;
+        const mean_y = points[0].price + sum_y / count;
 
         var covariance: f64 = 0;
         var variance_x: f64 = 0;
@@ -690,192 +715,6 @@ pub const LinearRegression = struct {
             .theta1 = theta1,
         };
     }
-
-    const PlotWidget = struct {
-        points: []const Point,
-        model: Model,
-        reference: Model,
-
-        fn widget(self: *PlotWidget) vaxis.vxfw.Widget {
-            return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
-        }
-
-        fn shouldExit(key: vaxis.Key) bool {
-            if (key.matches('q', .{})) {
-                return true;
-            }
-
-            if (key.matches(vaxis.Key.escape, .{})) {
-                return true;
-            }
-
-            if (key.matches('c', .{ .ctrl = true })) {
-                return true;
-            }
-
-            return false;
-        }
-
-        fn event(_: *anyopaque, ctx: *vaxis.vxfw.EventContext, ev: vaxis.vxfw.Event) anyerror!void {
-            switch (ev) {
-                .key_press => |key| {
-                    if (shouldExit(key)) {
-                        ctx.quit = true;
-
-                        ctx.consumeEvent();
-                    }
-                },
-
-                else => {},
-            }
-        }
-
-        fn cell(surface: vaxis.vxfw.Surface, col: u16, row: u16, grapheme: []const u8, style: vaxis.Style) void {
-            surface.writeCell(col, row, .{ .char = .{ .grapheme = grapheme }, .style = style });
-        }
-
-        fn text(surface: vaxis.vxfw.Surface, col: u16, row: u16, value: []const u8, style: vaxis.Style) void {
-            if (row >= surface.size.height) {
-                return;
-            }
-
-            for (value, 0..) |_, i| {
-                const x: u16 = col +| @as(u16, @intCast(i));
-
-                if (x >= surface.size.width) {
-                    break;
-                }
-
-                cell(surface, x, row, value[i .. i + 1], style);
-            }
-        }
-
-        fn draw(ptr: *anyopaque, ctx: vaxis.vxfw.DrawContext) std.mem.Allocator.Error!vaxis.vxfw.Surface {
-            const self: *PlotWidget = @ptrCast(@alignCast(ptr));
-            const width: u16 = @max(ctx.min.width, ctx.max.width orelse 80);
-            const height: u16 = @max(ctx.min.height, ctx.max.height orelse 24);
-            const surface = try vaxis.vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = width, .height = height });
-            const cyan: vaxis.Style = .{ .fg = .{ .rgb = .{ 90, 210, 255 } }, .bold = true };
-            const yellow: vaxis.Style = .{ .fg = .{ .rgb = .{ 255, 190, 50 } }, .bold = true };
-            const green: vaxis.Style = .{ .fg = .{ .rgb = .{ 80, 235, 130 } } };
-
-            text(surface, 1, 0, "Lineare regression price (x) / mileage in km (y)", cyan);
-
-            if (width < 56 or height < 20) {
-                text(surface, 1, 2, "Terminal too smal resize to at least 56 x 20", .{ .fg = .{ .rgb = .{ 255, 90, 90 } } });
-
-                return surface;
-            }
-
-            const left: u16 = 12;
-            const top: u16 = 2;
-            const plot_w: u16 = width - left - 2;
-            const plot_h: u16 = height - top - 9;
-
-            var minx = self.points[0].price;
-            var maxx = minx;
-            var miny = self.points[0].km;
-            var maxy = miny;
-
-            for (self.points) |p| {
-                minx = @min(minx, p.price);
-                maxx = @max(maxx, p.price);
-                miny = @min(miny, p.km);
-                maxy = @max(maxy, p.km);
-            }
-
-            minx = @min(minx, @min(self.model.estimate(miny), self.model.estimate(maxy)));
-            maxx = @max(maxx, @max(self.model.estimate(miny), self.model.estimate(maxy)));
-            minx = @min(minx, @min(self.reference.estimate(miny), self.reference.estimate(maxy)));
-            maxx = @max(maxx, @max(self.reference.estimate(miny), self.reference.estimate(maxy)));
-
-            for (0..plot_h) |y| {
-                cell(surface, left, top + @as(u16, @intCast(y)), "|", cyan);
-            }
-
-            for (0..plot_w) |x| {
-                cell(surface, left + @as(u16, @intCast(x)), top + plot_h, "-", cyan);
-            }
-
-            const sample_count: usize = @max(plot_w, plot_h) * 4;
-
-            for (0..sample_count) |sample| {
-                const fraction = @as(f64, @floatFromInt(sample)) / @as(f64, @floatFromInt(sample_count - 1));
-                const km = miny + (maxy - miny) * fraction;
-                const x = plotCoordinate(self.reference.estimate(km), minx, maxx, plot_w);
-                const y = plotCoordinate(km, miny, maxy, plot_h);
-
-                cell(surface, left + @as(u16, @intCast(x)), top + plot_h - 1 - @as(u16, @intCast(y)), "=", .{ .fg = .{ .rgb = .{ 70, 130, 255 } }, .bold = true });
-            }
-
-            for (0..sample_count) |sample| {
-                if (sample % 2 != 0) {
-                    continue;
-                }
-
-                const fraction = @as(f64, @floatFromInt(sample)) / @as(f64, @floatFromInt(sample_count - 1));
-                const km = miny + (maxy - miny) * fraction;
-                const x = plotCoordinate(self.model.estimate(km), minx, maxx, plot_w);
-                const y = plotCoordinate(km, miny, maxy, plot_h);
-
-                cell(surface, left + @as(u16, @intCast(x)), top + plot_h - 1 - @as(u16, @intCast(y)), "-", green);
-            }
-
-            for (self.points) |p| {
-                const x = plotCoordinate(p.price, minx, maxx, plot_w);
-                const y = plotCoordinate(p.km, miny, maxy, plot_h);
-
-                cell(surface, left + @as(u16, @intCast(x)), top + plot_h - 1 - @as(u16, @intCast(y)), "*", yellow);
-            }
-
-            const tick_count: usize = 5;
-
-            for (0..tick_count) |tick| {
-                const fraction = @as(f64, @floatFromInt(tick)) / @as(f64, tick_count - 1);
-                const x = @as(u16, @intFromFloat(@round(fraction * @as(f64, @floatFromInt(plot_w - 1)))));
-                const x_value = minx + (maxx - minx) * fraction;
-                const x_label = try std.fmt.allocPrint(ctx.arena, "{e:.2}", .{x_value});
-
-                text(surface, left + x -| @as(u16, @intCast(@min(x_label.len / 2, x))), top + plot_h + 1, x_label, .{});
-
-                const y = @as(u16, @intFromFloat(@round(fraction * @as(f64, @floatFromInt(plot_h - 1)))));
-                const y_value = miny + (maxy - miny) * fraction;
-                const y_label = try std.fmt.allocPrint(ctx.arena, "{e:.2}", .{y_value});
-                const y_col = left -| @as(u16, @intCast(y_label.len + 1));
-
-                text(surface, y_col, top + plot_h - 1 - y, y_label, .{});
-            }
-
-            const m = metrics(self.points, self.model);
-            const reference_metrics = metrics(self.points, self.reference);
-            const stats = try std.fmt.allocPrint(ctx.arena, "* data  - trained (green): theta0={d:.6} theta1={d:.10}", .{ self.model.theta0, self.model.theta1 });
-            const reference_stats = try std.fmt.allocPrint(ctx.arena, "= OLS truth (blue): theta0={d:.6} theta1={d:.10}", .{ self.reference.theta0, self.reference.theta1 });
-            const scores = try std.fmt.allocPrint(ctx.arena, "trained R2={d:.8} MAE={d:.4} RMSE={d:.4} | OLS R2={d:.8} RMSE={d:.4}", .{ m.r2, m.mae, m.rmse, reference_metrics.r2, reference_metrics.rmse });
-
-            text(surface, 1, height - 5, stats, .{});
-            text(surface, 1, height - 4, reference_stats, .{ .fg = .{ .rgb = .{ 70, 130, 255 } } });
-            text(surface, 1, height - 3, scores, .{});
-            text(surface, 1, height - 2, "Axes: linear price (x) and mileage km (y) | q/Esc/Ctrl-C: exit", .{});
-
-            return surface;
-        }
-    };
-
-    fn runPlot(init: std.process.Init, points: []const Point, model: Model) !void {
-        const reference = try ordinaryLeastSquares(points);
-        var tty_buffer: [4096]u8 = undefined;
-
-        var app = try vaxis.vxfw.App.init(init.io, init.gpa, init.environ_map, &tty_buffer);
-        defer app.deinit();
-
-        var plot: PlotWidget = .{
-            .points = points,
-            .model = model,
-            .reference = reference,
-        };
-
-        try app.run(plot.widget(), .{});
-    }
 };
 
 pub fn main(init: std.process.Init) void {
@@ -890,6 +729,11 @@ test "hypothesis and metrics" {
     const m = LinearRegression.Model{ .theta0 = 1, .theta1 = 2 };
     try std.testing.expectEqual(@as(f64, 5), m.estimate(2));
     try std.testing.expectApproxEqAbs(@as(f64, 1), LinearRegression.metrics(&p, m).r2, 1e-12);
+
+    const imperfect = LinearRegression.metrics(&p, .{ .theta0 = 1 });
+    try std.testing.expectApproxEqAbs(@as(f64, -1), imperfect.r2, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 1), imperfect.mae, 1e-12);
+    try std.testing.expectApproxEqAbs(@sqrt(@as(f64, 2)), imperfect.rmse, 1e-12);
 }
 test "CSV and weights" {
     const p = try LinearRegression.parseCsv(std.testing.allocator, "km,price\n0,1\n1,3\n");
@@ -897,6 +741,7 @@ test "CSV and weights" {
     try std.testing.expectEqual(@as(usize, 2), p.len);
     const z = try LinearRegression.parseWeights("");
     try std.testing.expectEqual(@as(f64, 0), z.theta0);
+    try std.testing.expectEqual(LinearRegression.Model{ .theta0 = 1, .theta1 = 2 }, try LinearRegression.parseWeights("theta0,theta1\n1,2\n"));
     try std.testing.expectError(error.InvalidWeights, LinearRegression.parseWeights("bad"));
 }
 
@@ -905,11 +750,6 @@ test "training exact line" {
     const m = try LinearRegression.train(&p, 1000, 0.1, 1e-12);
     try std.testing.expectApproxEqAbs(@as(f64, 1), m.theta0, 1e-8);
     try std.testing.expectApproxEqAbs(@as(f64, 2), m.theta1, 1e-8);
-}
-
-test "plot clipping" {
-    try std.testing.expectEqual(@as(usize, 0), LinearRegression.plotCoordinate(-1, 0, 10, 20));
-    try std.testing.expectEqual(@as(usize, 19), LinearRegression.plotCoordinate(20, 0, 10, 20));
 }
 
 test "ordinary least squares reference recovers an exact line" {
@@ -940,6 +780,7 @@ test "CSV accepts CRLF blank lines and whitespace" {
     defer std.testing.allocator.free(p);
     try std.testing.expectEqual(@as(usize, 1), p.len);
     try std.testing.expectEqual(@as(f64, 1), p[0].km);
+    try std.testing.expectEqual(@as(f64, 2), p[0].price);
 }
 
 test "weight parser rejects every malformed shape" {
@@ -977,6 +818,30 @@ test "constant target R squared convention" {
     const p = [_]LinearRegression.Point{ .{ .km = 0, .price = 7 }, .{ .km = 1, .price = 7 } };
     try std.testing.expectEqual(@as(f64, 1), LinearRegression.metrics(&p, .{ .theta0 = 7 }).r2);
     try std.testing.expectEqual(@as(f64, 0), LinearRegression.metrics(&p, .{}).r2);
+}
+
+test "constant decimal data is recognized despite rounding" {
+    const flat_price = [_]LinearRegression.Point{ .{ .km = 0, .price = 0.1 }, .{ .km = 1, .price = 0.1 }, .{ .km = 2, .price = 0.1 } };
+    const flat_km = [_]LinearRegression.Point{ .{ .km = 0.1, .price = 1 }, .{ .km = 0.1, .price = 2 }, .{ .km = 0.1, .price = 4 } };
+
+    try std.testing.expectEqual(@as(f64, 0), LinearRegression.metrics(&flat_price, .{}).r2);
+    try std.testing.expectError(error.UnusableReferenceModel, LinearRegression.ordinaryLeastSquares(&flat_km));
+}
+
+test "missing weight file means an untrained model" {
+    std.testing.log_level = .err;
+
+    const model = try LinearRegression.loadWeights(std.testing.allocator, std.testing.io, "no-such-weights.pt");
+
+    try std.testing.expectEqual(LinearRegression.Model{}, model);
+}
+
+test "saving onto a directory name is an error" {
+    try std.testing.expectError(error.IsDir, LinearRegression.save(.{}, std.testing.allocator, std.testing.io, "."));
+}
+
+test {
+    _ = PlotWindow;
 }
 
 test "seeded shuffle is deterministic" {

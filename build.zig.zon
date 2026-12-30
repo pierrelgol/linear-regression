@@ -4,9 +4,9 @@
     .fingerprint = 0x4970fdc9a1e2018f,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        .vaxis = .{
-            .url = "git+https://github.com/rockorager/libvaxis#cca454be4e002dbe1a386ff0fd3420ea21813fb5",
-            .hash = "vaxis-0.6.0-BWNV_DYXCgBP-oydkwMvwclWtjMrMAmSmg7cO6wtYFno",
+        .raylib = .{
+            .url = "git+https://github.com/raysan5/raylib#dbc56a87da87d973a9c5baa4e7438a9d20121d28",
+            .hash = "raylib-6.0.0-whq8uCSwLgWWeF3ec3dbG6Rr36SLFL-s2WJ1Q_2E22Bb",
         },
     },
     .paths = .{
@@ -16,6 +16,5 @@
         "LICENSE",
         "src",
         "data",
-        "weight.pt",
     },
 }
